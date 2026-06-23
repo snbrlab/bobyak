@@ -20,6 +20,9 @@ Supabase에서 그 날 밥약 현황을 읽어 Teams 채널에 요약을 게시�
   0 17 * * 1-5  cd /home/worker/asf/bobyak && TEAMS_WEBHOOK="..." python3 teams_notify.py --meal dinner
 """
 import os, json, argparse, datetime, urllib.request, urllib.error
+import smtplib
+from email.mime.text import MIMEText
+from email.utils import formataddr
 
 SUPA_URL = os.environ.get("BOBYAK_SUPA_URL", "https://wrtboawksvrqzjapsyym.supabase.co")
 SUPA_KEY = os.environ.get("BOBYAK_SUPA_KEY",
@@ -85,7 +88,28 @@ def build(meal, now):
         "title": f"{name} · {head}",
         "text": "  \n".join(lines[1:]),  # Teams 마크다운 줄바꿈
     }
-    return text, card
+    return {"text": text, "card": card, "name": name, "head": head, "lines": lines}
+
+
+def send_email(subject, html_body):
+    host = os.environ.get("MAIL_SMTP", "")
+    if not host:
+        raise SystemExit("MAIL_SMTP 미설정 (사내 SMTP 서버 주소 필요)")
+    port = int(os.environ.get("MAIL_PORT", "25"))
+    sender = os.environ.get("MAIL_FROM", "bobyak-noreply@example.com")
+    to = os.environ.get("MAIL_TO", "you@example.com")
+    msg = MIMEText(html_body, "html", "utf-8")
+    msg["Subject"] = subject
+    msg["From"] = formataddr(("밥약 알림", sender))
+    msg["To"] = to
+    with smtplib.SMTP(host, port, timeout=15) as s:
+        if os.environ.get("MAIL_TLS"):
+            s.starttls()
+        user, pw = os.environ.get("MAIL_USER"), os.environ.get("MAIL_PASS")
+        if user and pw:
+            s.login(user, pw)
+        s.sendmail(sender, [a.strip() for a in to.split(",")], msg.as_string())
+    print(f"메일 발송 완료 → {to}")
 
 
 def main():
@@ -94,32 +118,44 @@ def main():
                     help="미지정 시 14시 기준 자동(점심/저녁)")
     ap.add_argument("--dry-run", action="store_true", help="전송 안 하고 미리보기")
     ap.add_argument("--card", action="store_true",
-                    help="MessageCard로 전송(채널 Incoming Webhook용). 기본은 {'text':...} (단톡방/Power Automate용)")
+                    help="MessageCard로 전송(채널 Incoming Webhook용)")
+    ap.add_argument("--email", action="store_true",
+                    help="이메일로 발송 (Power Automate '새 메일 도착' 트리거 → 단톡방 게시용)")
     args = ap.parse_args()
 
     now = datetime.datetime.now(KST)
     meal = args.meal or ("dinner" if now.hour >= 14 else "lunch")
-    text, card = build(meal, now)
+    r = build(meal, now)
+    text = r["text"]
+    subject = f"[밥약알림] {r['name']} {r['head']}"
+    html_body = "<br>".join(r["lines"])
 
-    # 단톡방(Power Automate)은 보통 {"text": ...}를 받아 채팅에 그대로 게시
-    payload = card if args.card else {"text": text}
-
-    if args.dry_run or not WEBHOOK:
+    if args.dry_run:
         print("===== 미리보기 (단톡방에 갈 내용) =====")
         print(text)
-        print("\n===== payload =====")
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        if not WEBHOOK:
-            print("\n[TEAMS_WEBHOOK 미설정 → 전송 안 함]")
+        print("\n===== 이메일 모드 =====")
+        print(f"제목: {subject}")
+        print(f"본문(HTML): {html_body}")
+        print("\n===== 웹훅 모드 payload =====")
+        print(json.dumps(r["card"] if args.card else {"text": text}, ensure_ascii=False, indent=2))
         return
 
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(WEBHOOK, data=body, headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            print(f"전송 완료: HTTP {r.status}")
-    except urllib.error.HTTPError as e:
-        print(f"전송 실패: HTTP {e.code} {e.read().decode(errors='ignore')}")
+    if args.email or (os.environ.get("MAIL_SMTP") and not WEBHOOK):
+        send_email(subject, html_body)
+        return
+
+    if WEBHOOK:
+        payload = r["card"] if args.card else {"text": text}
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(WEBHOOK, data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                print(f"웹훅 전송 완료: HTTP {resp.status}")
+        except urllib.error.HTTPError as e:
+            print(f"전송 실패: HTTP {e.code} {e.read().decode(errors='ignore')}")
+        return
+
+    print("[전송 대상 미설정] --email(MAIL_SMTP) 또는 TEAMS_WEBHOOK 필요. --dry-run으로 미리보기.")
 
 
 if __name__ == "__main__":
